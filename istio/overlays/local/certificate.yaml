@@ -1,0 +1,17 @@
+# Domain and secretName come from settings.yaml.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: gateway-tls
+  namespace: istio-ingress
+spec:
+  secretName: invalid
+  dnsNames:
+    - invalid
+    - '*.invalid'
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    kind: ClusterIssuer
+    name: local-ca

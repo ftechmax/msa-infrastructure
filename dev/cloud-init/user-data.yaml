@@ -1,0 +1,101 @@
+#cloud-config
+# First boot of the local k3s VM. Rendered by vm.sh / vm.ps1, which fill in the
+# {{...}} placeholders.
+hostname: '{{HOSTNAME}}'
+fqdn: '{{HOSTNAME}}.{{DOMAIN}}'
+
+users:
+  - name: '{{USER}}'
+    groups: [sudo]
+    shell: /bin/bash
+    sudo: 'ALL=(ALL) NOPASSWD:ALL'
+    lock_passwd: true
+    ssh_authorized_keys:
+      - '{{SSH_PUBLIC_KEY}}'
+ssh_pwauth: false
+disable_root: true
+
+package_update: true
+packages:
+  - curl
+  # dnsmasq binary only: no Debian service or resolvconf hooks; local-dns.service runs it.
+  - dnsmasq-base
+  # dig, for checking DNS on the VM.
+  - bind9-dnsutils
+  # Hypervisor integration: hyperv-daemons or qemu-guest-agent.
+  - '{{GUEST_AGENT}}'
+
+write_files:
+  # Every name in *.{{DOMAIN}} resolves to this VM, where the Istio gateway routes
+  # by host. The host sends only that zone here; pods reach it via CoreDNS.
+  - path: /etc/local-dns/dnsmasq.conf
+    content: |
+      # Only the node IP: not lo, cni0, flannel.1 or the pod veths. bind-dynamic copes
+      # with the address appearing after dnsmasq starts.
+      listen-address={{VM_IP}}
+      bind-dynamic
+      # No upstream and no /etc/hosts: nothing but this zone is answered.
+      no-resolv
+      no-hosts
+      pid-file=
+      address=/{{DOMAIN}}/{{VM_IP}}
+  - path: /etc/systemd/system/local-dns.service
+    content: |
+      [Unit]
+      Description=dnsmasq for *.{{DOMAIN}}
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/local-dns/dnsmasq.conf
+      Restart=on-failure
+
+      [Install]
+      WantedBy=multi-user.target
+  - path: /etc/rancher/k3s/config.yaml
+    content: |
+      node-ip: {{VM_IP}}
+      tls-san:
+        - {{VM_IP}}
+        - {{HOSTNAME}}.{{DOMAIN}}
+      # The Istio gateway serves ports 80 and 443 through k3s' ServiceLB instead.
+      disable:
+        - traefik
+      write-kubeconfig-mode: "0644"
+  # The registry (registry/) listens on NodePort 32000 over plain HTTP. The node
+  # pulls through it directly, so containerd doesn't depend on DNS.
+  - path: /etc/rancher/k3s/registries.yaml
+    content: |
+      mirrors:
+        "registry:5000":
+          endpoint:
+            - "http://127.0.0.1:32000"
+  # Lets pods resolve *.{{DOMAIN}} the same way the host does. k3s deploys
+  # everything in this directory; its CoreDNS imports the *.server keys.
+  - path: /var/lib/rancher/k3s/server/manifests/coredns-custom.yaml
+    content: |
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: coredns-custom
+        namespace: kube-system
+      data:
+        local-dns.server: |
+          {{DOMAIN}}:53 {
+              errors
+              cache 30
+              forward . {{VM_IP}}
+          }
+
+runcmd:
+  - systemctl daemon-reload
+  - systemctl enable --now local-dns.service
+  # Stable channel at install; k3s/overlays/local keeps it there afterwards.
+  - curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
+  - INSTALL_K3S_CHANNEL=stable sh /tmp/k3s-install.sh
+  # helm renders istio/ (kubectl kustomize --enable-helm) when bootstrap.sh runs here.
+  - curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 -o /tmp/get-helm-3.sh
+  - bash /tmp/get-helm-3.sh
+  # CoreDNS reads coredns-custom only at startup and may have started before it existed.
+  - timeout 300 sh -c 'until k3s kubectl -n kube-system get deployment coredns >/dev/null 2>&1; do sleep 2; done'
+  - k3s kubectl -n kube-system rollout restart deployment coredns

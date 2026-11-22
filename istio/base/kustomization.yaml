@@ -2,42 +2,19 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
-  - namespace.yaml
   - ingress-ns.yaml
-  - https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
   - gateway.yaml
   - http-to-https-redirect.yaml
 
 helmCharts:
-  # --- Control plane + ingress ---
-  - name: base
-    repo: https://blob.istio.io/istio-release/charts
-    version: 1.32.0
-    releaseName: istio-base
-    namespace: istio-system
-
   - name: istiod
     repo: https://blob.istio.io/istio-release/charts
     version: 1.32.0
     releaseName: istiod
     namespace: istio-system
     valuesInline:
-      profile: ambient
-
-  # --- Ambient mesh data plane ---
-  # - name: cni
-  #   repo: https://blob.istio.io/istio-release/charts
-  #   version: 1.32.0
-  #   releaseName: istio-cni
-  #   namespace: istio-system
-  #   valuesInline:
-  #     profile: ambient
-
-  # - name: ztunnel
-  #   repo: https://blob.istio.io/istio-release/charts
-  #   version: 1.32.0
-  #   releaseName: istio-ztunnel
-  #   namespace: istio-system
+      global:
+        variant: distroless
 
 labels:
   - includeSelectors: true

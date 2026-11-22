@@ -1,5 +1,6 @@
 # kubectl artifacts
 istio/base/charts/
+istio/crd/charts/
 
 # Local TLS trust material
 *.crt

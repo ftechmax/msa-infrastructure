@@ -1,0 +1,9 @@
+# krun's build pod runs in default and pushes to registry:5000.
+apiVersion: v1
+kind: Service
+metadata:
+  name: registry
+  namespace: default
+spec:
+  type: ExternalName
+  externalName: registry.registry.svc.cluster.local

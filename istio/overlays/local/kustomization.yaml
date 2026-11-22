@@ -5,6 +5,7 @@ resources:
   - ../../base
   - ../../network-policies
   - settings.yaml
+  - certificate.yaml
 
 replacements:
   - source:
@@ -33,6 +34,19 @@ replacements:
           name: http-to-https-redirect
         fieldPaths:
           - spec.hostnames.1
+      - select:
+          kind: Certificate
+          name: gateway-tls
+        fieldPaths:
+          - spec.dnsNames.0
+      - select:
+          kind: Certificate
+          name: gateway-tls
+        fieldPaths:
+          - spec.dnsNames.1
+        options:
+          delimiter: '.'
+          index: 1
   - source:
       kind: ConfigMap
       name: istio-settings
@@ -43,6 +57,11 @@ replacements:
           name: gateway
         fieldPaths:
           - spec.listeners.[name=https].tls.certificateRefs.0.name
+      - select:
+          kind: Certificate
+          name: gateway-tls
+        fieldPaths:
+          - spec.secretName
 
 # Narrow the API server egress from the private address ranges to the node
 # network, e.g. 192.168.1.0/24:

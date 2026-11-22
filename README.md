@@ -8,13 +8,13 @@ Kustomize base/overlay pattern.
 
 | Directory         | Purpose                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------- |
-| `istio/`          | Istio (ambient profile) control plane, Gateway API CRDs, and north-south `Gateway` in `istio-ingress`.    |
+| `istio/`          | Istio control plane, Gateway API CRDs, and north-south `Gateway` in `istio-ingress`.                      |
 | `cert-manager/`   | [cert-manager](https://cert-manager.io/) for certificate issuance.                                        |
 | `sealed-secrets/` | [Bitnami Sealed Secrets](https://github.com/bitnami-labs/sealed-secrets) controller.                      |
 | `reloader/`       | [Stakater Reloader](https://github.com/stakater/Reloader) restarts workloads on ConfigMap/Secret change.  |
 | `rabbitmq/`       | RabbitMQ cluster + messaging-topology operators, admin user, management UI.                               |
 | `opentelemetry/`  | OpenTelemetry Collector receiving OTLP (traces/metrics/logs) for services to export to.                   |
-| `registry/`       | In-cluster OCI image registry (NodePort `32000`) for local development.                                   |
+| `registry/`       | In-cluster OCI image registry for local development, used as `registry:5000`.                             |
 | `k3s/`            | [system-upgrade-controller](https://github.com/rancher/system-upgrade-controller) + a k3s upgrade `Plan`. |
 
 ## Prerequisites
@@ -22,6 +22,9 @@ Kustomize base/overlay pattern.
 - A running Kubernetes cluster
 - [`kubectl`](https://kubernetes.io/docs/tasks/tools/)
 - [`helm`](https://helm.sh/docs/intro/install/)
+
+For a local cluster, [`dev/`](dev/README.md) creates a k3s VM on Hyper-V (Windows)
+or KVM/QEMU (Linux) with everything below deployed.
 
 ## Repository layout
 
@@ -40,27 +43,34 @@ resources depending on them. Apply these first.
 
 ## Deploying
 
-Order matters: apply CRDs/operators and Istio before the workloads that depend
-on them.
+Deploying these resources in the proper order matters, so we apply CRDs/operators and Istio before the workloads that depend on them. The RabbitMQ topology operator gets its webhook certificate from cert-manager, so cert-manager comes first. Wait for each step's workloads to be ready before the next as CRD's can take a few seconds to become available.
 
 ```sh
-# 1. CRDs / operators
+# 1. k3s upgrades
 kubectl apply -k k3s/crd
-kubectl apply -k rabbitmq/crd
+kubectl apply -k k3s/overlays/local
 
 # 2. Platform: cert-manager, sealed-secrets, reloader
+kubectl apply -k cert-manager/crd
 kubectl apply -k cert-manager/overlays/local
 kubectl apply -k sealed-secrets/overlays/local
 kubectl apply -k reloader/overlays/local
 
-# 3. Networking
+# 3. RabbitMQ operators (need cert-manager)
+kubectl apply -k rabbitmq/crd
+
+# 4. Networking
+kubectl kustomize --enable-helm istio/crd | kubectl apply --server-side -f -
 kubectl kustomize --enable-helm istio/overlays/local | kubectl apply -f -
 
-# 4. Messaging / observability / registry
+# 5. Messaging / observability / registry
 kubectl apply -k rabbitmq/overlays/local
 kubectl apply -k opentelemetry/overlays/local
 kubectl apply -k registry/overlays/local
 ```
+
+[`dev/bootstrap.sh`](dev/bootstrap.sh) runs these steps against the current
+kubectl context, waiting for each one and retrying while CRDs and webhooks start.
 
 ## Observability
 
@@ -71,30 +81,6 @@ collector's own logs via the `debug` exporter — there is **no external backend
 configured**. Add exporters (e.g. `otlphttp` to Tempo/Loki, `prometheus`) to
 `opentelemetry/base/configmap.yaml` and wire them into the pipelines to ship
 telemetry to a real backend.
-
-## Service mesh
-
-The cluster runs Istio in the **ambient** profile. A namespace joins the mesh
-when it carries the `istio.io/dataplane-mode: ambient` label; its pods then get
-transparent L4 mTLS through ztunnel.
-
-Namespaces that carry application or data-plane traffic are meshed so that
-traffic between them is authenticated and encrypted.
-
-| Namespace         | Meshed | Reason                                                                          |
-| ----------------- | ------ | ------------------------------------------------------------------------------- |
-| `istio-ingress`   | yes    | Terminates north-south traffic at the `Gateway`; the entry point into the mesh. |
-| `observability`   | yes    | Receives OTLP telemetry from every service.                                     |
-| `rabbitmq-system` | yes    | Message bus for the services; in-mesh so publishers/consumers get mTLS.         |
-| `registry`        | no     | Images aren't confidential.                                                     |
-| `istio-system`    | no     | The mesh control plane itself must not be enrolled in its own data plane.       |
-| `kube-system`     | no     | Core Kubernetes and sealed-secrets.                                             |
-| `system-upgrade`  | no     | Runs privileged node-upgrade jobs that bypass normal pod networking.            |
-| `reloader-system` | no     | Only calls the Kubernetes API server.                                           |
-
-mTLS is currently **PERMISSIVE**: meshed pods negotiate mTLS with each other but
-still accept plaintext, so out-of-mesh clients such as the registry reached
-over its NodePort keep working.
 
 ## Network policies
 
@@ -171,19 +157,24 @@ DNS stays allowed for every pod that resolves names, so a compromised
 dependency could still leak data through DNS queries. Blocking that needs a
 DNS-level filter, not a network policy.
 
-The policies assume ztunnel is not running. With the ambient data plane
-enabled, traffic between meshed pods arrives on port `15008` and kubelet probes
-come from `169.254.7.127`, and both need extra rules.
-
 The policies need a CNI that enforces them; k3s does this out of the box.
 
 ## Accessing services
 
 Configure the HTTPS domain and TLS Secret name in
 `istio/overlays/local/settings.yaml` (default: `kube.internal` and
-`gateway-tls`). The Secret must exist in `istio-ingress` with a certificate
-covering `*.kube.internal`. HTTP requests for the configured domain and
-its subdomains redirect to HTTPS with status 301.
+`gateway-tls`). The local overlay issues that Secret in `istio-ingress` for
+the domain and its subdomains from `local-ca`, a self-signed CA that
+`cert-manager/overlays/local` creates, so clients warn until they trust it. Its
+certificate is the `ca.crt` key of `cert-manager/local-ca`:
+
+```sh
+kubectl -n cert-manager get secret local-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > local-ca.crt
+```
+
+The `http` listener only accepts routes from `istio-ingress`, so application
+routes attach to HTTPS alone. HTTP requests for the configured domain and its
+subdomains redirect to HTTPS with status 301.
 
 Web UIs are exposed through the Istio `Gateway` in `istio-ingress` (HTTPS on
 port 443) via `HTTPRoute`s on the `*.kube.internal` domain. If you change the
@@ -193,14 +184,16 @@ domain, update the hostname in `rabbitmq/management/httproute.yaml` to match.
 | ------------------- | ------------------------ |
 | RabbitMQ management | `rabbitmq.kube.internal` |
 
-Point these hostnames at the gateway's ingress IP, e.g. in `/etc/hosts`:
+The [local VM](dev/README.md) resolves these names for you. On other clusters,
+point them at the gateway's ingress IP, e.g. in `/etc/hosts`:
 
 ```
 <gateway-ip> rabbitmq.kube.internal
 ```
 
-The image registry is reached directly on the node via NodePort `32000`
-(`localhost:32000` on a single-node cluster).
+Workloads reference images as `registry:5000/<name>:latest`. On the
+[local VM](dev/README.md#registry), k3s pulls that name through the registry's
+NodePort.
 
 ## Secrets
 
