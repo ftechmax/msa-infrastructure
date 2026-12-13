@@ -21,7 +21,6 @@ data:
 
     exporters:
       # Default sink: writes received telemetry to the collector's own logs.
-      # Replace/extend with real backends (e.g. otlphttp, prometheus) per environment.
       debug:
         verbosity: normal
 

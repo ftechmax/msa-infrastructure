@@ -5,7 +5,8 @@ metadata:
   labels:
     app: otel-collector
   annotations:
-    configmap.reloader.stakater.com/reload: 'otel-collector-config'
+    configmap.reloader.stakater.com/reload: 'otel-collector-config,otel-collector-backend'
+    secret.reloader.stakater.com/reload: 'otel-collector-backend'
 spec:
   replicas: 1
   revisionHistoryLimit: 2
@@ -19,9 +20,27 @@ spec:
     spec:
       containers:
         - name: otel-collector
-          image: otel/opentelemetry-collector-contrib:0.165.0
+          image: otel/opentelemetry-collector-contrib:0.167.0
           args:
             - --config=/etc/otel/config.yaml
+            - --config=env:BACKEND_CONFIG
+          # Optional, from opentelemetry/backends
+          envFrom:
+            - configMapRef:
+                name: otel-collector-backend
+                optional: true
+            - secretRef:
+                name: otel-collector-backend
+                optional: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: otlp-grpc
               containerPort: 4317

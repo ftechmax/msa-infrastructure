@@ -1,17 +1,31 @@
 #!/usr/bin/env bash
-# Deploys every component's local overlay onto the current kubectl context, in
-# dependency order, waiting for each layer before the next. Safe to re-run.
-#
-# vm.sh / vm.ps1 copy the repository into the VM and run this there. It also
-# works from any machine with kubectl and helm: KUBECONFIG=... dev/bootstrap.sh
+# Deploys local overlays in dependency order.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/.."
+local_vm=false
+case "$#:${1:-}" in
+0:)
+  vm_kubeconfig=/etc/rancher/k3s/k3s.yaml
+  # This DNS config is installed by the VM's cloud-init.
+  if [[ ! -f /etc/local-dns/dnsmasq.conf || ! -r $vm_kubeconfig || ${KUBECONFIG:-$vm_kubeconfig} != "$vm_kubeconfig" ]]; then
+    echo 'Pass the target cluster explicitly: dev/bootstrap.sh --kubeconfig <file>' >&2
+    exit 1
+  fi
+  KUBECONFIG=$vm_kubeconfig
+  local_vm=true
+  ;;
+2:--kubeconfig)
+  [[ -f $2 && -r $2 ]] || { echo "Can't read kubeconfig '$2'." >&2; exit 1; }
+  KUBECONFIG=$(realpath -- "$2")
+  ;;
+*)
+  echo 'Usage: dev/bootstrap.sh [--kubeconfig <file>]' >&2
+  exit 1
+  ;;
+esac
+export KUBECONFIG
 
-# Inside the k3s VM, use the node's own kubeconfig.
-if [[ -z ${KUBECONFIG:-} && -r /etc/rancher/k3s/k3s.yaml ]]; then
-  export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
-fi
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 for tool in kubectl helm; do
   command -v "$tool" >/dev/null || { echo "$tool is not installed or not on PATH." >&2; exit 1; }
@@ -19,10 +33,8 @@ done
 
 step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 
-# Renders a kustomization and applies it. Server-side, because some CRDs are too
-# large for client-side apply's last-applied annotation. Waits for the CRDs it
-# applied, so the next step can use them. An admission webhook can still be
-# starting after its deployment is Available, so a failed pass is retried.
+# Server-side apply avoids the annotation size limit on large CRDs.
+# Retry because admission webhooks may start after their deployments become Available.
 deploy() {
   local manifest attempt applied crds
   manifest=$(mktemp)
@@ -45,7 +57,24 @@ deploy() {
   return 1
 }
 
-step "Deploying to context $(kubectl config current-context)"
+server=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')
+step "Deploying to $server ($KUBECONFIG)"
+
+if [[ $local_vm == true ]]; then
+  bundled_chart=$(kubectl -n kube-system get helmcharts.helm.cattle.io gateway-api-crd --ignore-not-found -o name)
+  if [[ -n $bundled_chart ]]; then
+    echo 'The bundled k3s Gateway API chart is installed. See Gateway API under Updating in dev/README.md.' >&2
+    exit 1
+  fi
+  # Older VMs need this on disk before the upgrade plan can restart k3s.
+  drop_in=/etc/rancher/k3s/config.yaml.d/90-msa-gateway-api.yaml
+  setting='disable+: [gateway-api-crd]'
+  if ! grep -Fxq '  - gateway-api-crd' /etc/rancher/k3s/config.yaml &&
+     ! grep -Fxq "$setting" "$drop_in" 2>/dev/null; then
+    sudo install -d "$(dirname "$drop_in")"
+    printf '%s\n' "$setting" | sudo tee "$drop_in" >/dev/null
+  fi
+fi
 
 step 'k3s: system-upgrade-controller and upgrade plan'
 deploy k3s/crd

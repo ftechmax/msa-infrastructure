@@ -7,8 +7,8 @@ istio/crd/charts/
 *.key
 *.pem
 
+# Grafana Cloud credentials
+*.env
+
 # Other
-/istio/overlays/internal/
-/rabbitmq/overlays/internal/
-/sealed-secrets/overlays/internal/
-/cert-manager/overlays/internal/
+/*/overlays/internal/

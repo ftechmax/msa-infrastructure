@@ -20,7 +20,6 @@ packages:
   - curl
   # dnsmasq binary only: no Debian service or resolvconf hooks; local-dns.service runs it.
   - dnsmasq-base
-  # dig, for checking DNS on the VM.
   - bind9-dnsutils
   # Hypervisor integration: hyperv-daemons or qemu-guest-agent.
   - '{{GUEST_AGENT}}'
@@ -58,9 +57,11 @@ write_files:
       tls-san:
         - {{VM_IP}}
         - {{HOSTNAME}}.{{DOMAIN}}
-      # The Istio gateway serves ports 80 and 443 through k3s' ServiceLB instead.
+      # The Istio gateway serves ports 80 and 443 through k3s' ServiceLB instead, and
+      # istio/crd installs the Gateway API CRDs.
       disable:
         - traefik
+        - gateway-api-crd
       write-kubeconfig-mode: "0644"
   # The registry (registry/) listens on NodePort 32000 over plain HTTP. The node
   # pulls through it directly, so containerd doesn't depend on DNS.
@@ -90,9 +91,8 @@ write_files:
 runcmd:
   - systemctl daemon-reload
   - systemctl enable --now local-dns.service
-  # Stable channel at install; k3s/overlays/local keeps it there afterwards.
   - curl -sfL https://get.k3s.io -o /tmp/k3s-install.sh
-  - INSTALL_K3S_CHANNEL=stable sh /tmp/k3s-install.sh
+  - INSTALL_K3S_CHANNEL={{K3S_CHANNEL}} sh /tmp/k3s-install.sh
   # helm renders istio/ (kubectl kustomize --enable-helm) when bootstrap.sh runs here.
   - curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 -o /tmp/get-helm-3.sh
   - bash /tmp/get-helm-3.sh

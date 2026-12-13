@@ -1,0 +1,119 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - '**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  manifests:
+    name: Validate manifests
+    runs-on: ubuntu-latest
+    env:
+      # renovate: datasource=github-releases depName=yannh/kubeconform
+      KUBECONFORM_VERSION: v0.8.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL "https://github.com/yannh/kubeconform/releases/download/$KUBECONFORM_VERSION/kubeconform-linux-amd64.tar.gz" |
+            sudo tar -xz -C /usr/local/bin kubeconform
+
+      - name: Install PyYAML
+        run: sudo apt-get install -y python3-yaml
+
+      - name: Render and validate
+        run: .github/scripts/validate-manifests.sh
+
+  scripts:
+    name: Lint scripts
+    runs-on: ubuntu-latest
+    env:
+      # renovate: datasource=github-releases depName=koalaman/shellcheck
+      SHELLCHECK_VERSION: v0.12.0
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install shellcheck
+        run: |
+          curl -fsSL "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz" |
+            sudo tar -xJ -C /usr/local/bin --strip-components=1 "shellcheck-$SHELLCHECK_VERSION/shellcheck"
+
+      - name: shellcheck
+        run: /usr/local/bin/shellcheck dev/*.sh .github/scripts/*.sh
+
+      # The excluded rules are for reusable modules; vm.ps1 is an interactive script.
+      - name: PSScriptAnalyzer
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Invoke-ScriptAnalyzer -Path dev -Recurse -Severity Error, Warning -EnableExit -ExcludeRule `
+            PSAvoidUsingWriteHost, PSUseShouldProcessForStateChangingFunctions, PSUseSingularNouns
+
+  bootstrap:
+    name: Bootstrap k3s
+    needs: [manifests, scripts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install PyYAML
+        run: sudo apt-get install -y python3-yaml
+
+      - name: Install k3s
+        run: |
+          node_ip=$(ip -4 -o route get 1.1.1.1 | grep -oP 'src \K\S+')
+          echo "NODE_IP=$node_ip" >>"$GITHUB_ENV"
+          sudo python3 .github/scripts/k3s_config.py "$node_ip"
+          curl -sfL https://get.k3s.io -o "$RUNNER_TEMP/k3s-install.sh"
+          channel=$(bash dev/k3s-channel.sh)
+          INSTALL_K3S_CHANNEL=$channel sh "$RUNNER_TEMP/k3s-install.sh"
+          timeout 180 sh -c 'until kubectl wait --for=condition=Ready node --all --timeout=60s; do sleep 2; done'
+
+      - name: Bootstrap
+        run: dev/bootstrap.sh --kubeconfig "$KUBECONFIG"
+
+      - name: Bootstrap again
+        run: dev/bootstrap.sh --kubeconfig "$KUBECONFIG"
+
+      - name: Reach RabbitMQ through the gateway
+        run: |
+          kubectl -n cert-manager get secret local-ca -o jsonpath='{.data.ca\.crt}' | base64 -d >"$RUNNER_TEMP/ca.crt"
+          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors --max-time 10 \
+            --cacert "$RUNNER_TEMP/ca.crt" \
+            --resolve "rabbitmq.kube.internal:443:$NODE_IP" \
+            -o /dev/null -w 'HTTP %{http_code}\n' \
+            https://rabbitmq.kube.internal
+
+      - name: Collect diagnostics
+        if: ${{ failure() }}
+        run: |
+          out=$RUNNER_TEMP/diagnostics
+          mkdir -p "$out"
+          kubectl get pods -A -o wide | tee "$out/pods.txt" || true
+          kubectl get events -A --sort-by=.lastTimestamp | tee "$out/events.txt" || true
+          kubectl describe nodes,pods -A >"$out/describe.txt" || true
+          kubectl cluster-info dump -A --output-directory="$out/cluster" >/dev/null || true
+          sudo journalctl -u k3s --no-pager | tee "$out/k3s.log" >/dev/null || true
+
+      - name: Upload diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: diagnostics
+          path: ${{ runner.temp }}/diagnostics

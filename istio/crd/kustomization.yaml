@@ -3,13 +3,13 @@ kind: Kustomization
 
 resources:
   - namespace.yaml
-  - https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/experimental-install.yaml
+  - https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.7.0/standard-install.yaml
 
 helmCharts:
   # make sure the version matches istiod in ../base
   - name: base
     repo: https://blob.istio.io/istio-release/charts
-    version: 1.32.0
+    version: 1.32.1
     releaseName: istio-base
     namespace: istio-system
 

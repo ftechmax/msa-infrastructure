@@ -1,4 +1,3 @@
-# Isolates every pod in the namespace: only DNS out.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

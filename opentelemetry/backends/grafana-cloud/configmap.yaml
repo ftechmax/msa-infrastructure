@@ -1,0 +1,27 @@
+# The collector merges this over its own configuration. The GRAFANA_CLOUD_* values
+# come from the Secret otel-collector-backend, see the README.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-backend
+data:
+  BACKEND_CONFIG: |
+    extensions:
+      basicauth/backend:
+        client_auth:
+          username: ${env:GRAFANA_CLOUD_INSTANCE_ID}
+          password: ${env:GRAFANA_CLOUD_TOKEN}
+    exporters:
+      otlp_http/backend:
+        endpoint: ${env:GRAFANA_CLOUD_OTLP_ENDPOINT}
+        auth:
+          authenticator: basicauth/backend
+    service:
+      extensions: [health_check, basicauth/backend]
+      pipelines:
+        traces:
+          exporters: [otlp_http/backend]
+        metrics:
+          exporters: [otlp_http/backend]
+        logs:
+          exporters: [otlp_http/backend]

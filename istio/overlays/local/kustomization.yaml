@@ -63,9 +63,18 @@ replacements:
         fieldPaths:
           - spec.secretName
 
+patches:
+  # The chart requests 2 GiB, a quarter of the local VM's memory.
+  - target:
+      kind: Deployment
+      name: istiod
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/requests/memory
+        value: 256Mi
+
 # Narrow the API server egress from the private address ranges to the node
-# network, e.g. 192.168.1.0/24:
-# patches:
+# network, e.g. 192.168.1.0/24, by adding this patch:
 #   - target:
 #       kind: NetworkPolicy
 #       name: istiod

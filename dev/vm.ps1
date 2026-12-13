@@ -12,7 +12,7 @@
       stop       shuts the VM down
       ssh        shell on the VM
       dns        (re)applies the NRPT rule for *.kube.internal                 (elevated)
-      bootstrap  copies this repository to the VM and deploys it; safe to re-run
+      bootstrap  copies the deployment files to the VM and applies them
 
 .EXAMPLE
     .\dev\vm.ps1 create
@@ -28,7 +28,6 @@ Set-StrictMode -Version 3.0
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-# No command: show the help above (one copy of it, read back with Get-Help).
 if (-not $Command) {
     $help = Get-Help $PSCommandPath
     Write-Host "Usage: .\dev\vm.ps1 <command>`n"
@@ -38,7 +37,6 @@ if (-not $Command) {
     exit 1
 }
 
-# --- Settings -----------------------------------------------------------------------------
 # VM settings apply when the VM is created: change them here, then remove + create.
 # Keep them in sync with vm.sh.
 
@@ -57,8 +55,6 @@ $Domain       = 'kube.internal'     # dnsmasq on the VM answers every name in it
 $DebianImageBase = 'https://cloud.debian.org/images/cloud/trixie/latest'
 $DebianImageFile = 'debian-13-generic-amd64.tar.xz'
 
-# --- Paths --------------------------------------------------------------------------------
-
 $RepoRoot      = Split-Path $PSScriptRoot
 $CloudInitDir  = Join-Path $PSScriptRoot 'cloud-init'
 $CacheDir      = Join-Path $env:LOCALAPPDATA $VmName
@@ -70,8 +66,6 @@ $DnsMarker     = $VmName                        # NRPT rule comment
 $RemoteRepo    = 'msa-infrastructure'           # in the VM user's home
 # Windows' own tar (bsdtar) reads .tar.xz; Git's GNU tar may come first on PATH.
 $Tar           = Join-Path $env:SystemRoot 'System32\tar.exe'
-
-# --- Helpers ------------------------------------------------------------------------------
 
 function Write-Step([string] $Message) {
     Write-Host "==> $Message" -ForegroundColor Cyan
@@ -96,7 +90,6 @@ function Assert-Tool([string[]] $Names) {
     }
 }
 
-# Runs a native program and fails on a non-zero exit code. Returns its stdout.
 function Invoke-Native([string] $Exe, [string[]] $Arguments) {
     & $Exe @Arguments
     if ($LASTEXITCODE -ne 0) {
@@ -125,7 +118,6 @@ function Write-Utf8File([string] $Path, [string] $Text) {
     [IO.File]::WriteAllText($Path, $Text.Replace("`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
 }
 
-# Fills {{KEY}} placeholders; fails on any placeholder left over.
 function Expand-Template([string] $Path, [hashtable] $Values) {
     $text = [IO.File]::ReadAllText($Path).Replace("`r`n", "`n")
     foreach ($key in $Values.Keys) {
@@ -168,8 +160,6 @@ function Assert-VmExists {
     if (-not (Get-DevVm)) { throw "VM $VmName doesn't exist; create it with .\dev\vm.ps1 create (elevated)." }
 }
 
-# --- create: network ----------------------------------------------------------------------
-
 function Initialize-Network {
     if (-not (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue)) {
         Write-Step "Creating internal switch $SwitchName"
@@ -202,8 +192,6 @@ function Get-UpstreamDns {
     }
     @($servers + '1.1.1.1') | Select-Object -Unique
 }
-
-# --- create: disk -------------------------------------------------------------------------
 
 # Hyper-V boots only VHD/VHDX, and Debian publishes no VHD of its generic image (its azure
 # image is built for Azure's metadata service). A fixed VHD is the raw disk data followed by
@@ -311,8 +299,6 @@ function New-VmDisk([string] $VhdxPath) {
     Resize-VHD -Path $VhdxPath -SizeBytes ($DiskGB * 1GB)
 }
 
-# --- create: cloud-init seed --------------------------------------------------------------
-
 # cloud-init NoCloud seed: a small vfat disk labelled CIDATA holding user-data, meta-data
 # and network-config. NoCloud reads that label from vfat or iso9660; vfat can be made with
 # Windows' own disk cmdlets.
@@ -320,6 +306,9 @@ function New-VmDisk([string] $VhdxPath) {
 function New-SeedDisk([string] $VhdxPath) {
     $mac = ((Get-VmMac) -replace '(..)(?!$)', '$1:').ToLowerInvariant()
     $dnsServers = (Get-UpstreamDns | ForEach-Object { "'$_'" }) -join ', '
+    $plan = Join-Path $RepoRoot 'k3s/overlays/local/plan.yaml'
+    $channels = [regex]::Matches([IO.File]::ReadAllText($plan), '(?m)^  channel: https://update\.k3s\.io/v1-release/channels/(v[0-9]+\.[0-9]+)[ \t\r]*$')
+    if ($channels.Count -ne 1) { throw "Expected one k3s minor channel in $plan." }
 
     $seed = Join-Path $CacheDir 'seed'
     Remove-Item -Recurse -Force $seed -ErrorAction SilentlyContinue
@@ -327,6 +316,7 @@ function New-SeedDisk([string] $VhdxPath) {
     Write-Utf8File (Join-Path $seed 'user-data') (Expand-Template (Join-Path $CloudInitDir 'user-data.yaml') @{
         HOSTNAME = $VmName; DOMAIN = $Domain; USER = $VmUser; VM_IP = $VmIp
         SSH_PUBLIC_KEY = (Get-Content "$SshKey.pub" -Raw).Trim(); GUEST_AGENT = 'hyperv-daemons'
+        K3S_CHANNEL = $channels[0].Groups[1].Value
     })
     Write-Utf8File (Join-Path $seed 'network-config') @"
 version: 2
@@ -363,8 +353,6 @@ ethernets:
     Remove-Item -Recurse -Force $seed
 }
 
-# --- create: VM ---------------------------------------------------------------------------
-
 function New-DevVm {
     $vmDir = Get-VmDir
     $vhdx = Join-Path $vmDir "$VmName.vhdx"
@@ -400,7 +388,7 @@ function Wait-VmReady {
             if ($client.ConnectAsync($VmIp, 22).Wait(2000) -and $client.Connected) { break }
         }
         catch {
-            # Not listening yet.
+            Write-Verbose 'Not listening yet.'
         }
         finally {
             $client.Dispose()
@@ -435,7 +423,7 @@ function Invoke-Create {
     if (-not (Get-Module -ListAvailable Hyper-V)) {
         throw "Hyper-V isn't enabled. Enable it (then reboot) with: Enable-WindowsOptionalFeature -Online -FeatureName Microsoft-Hyper-V -All"
     }
-    Assert-Tool @('ssh', 'scp', 'ssh-keygen', 'curl.exe')
+    Assert-Tool @('ssh', 'scp', 'ssh-keygen', 'curl.exe', 'git')
 
     Initialize-Network
 
@@ -461,8 +449,6 @@ function Invoke-Create {
     Write-Host "kubectl: `$env:KUBECONFIG = '$Kubeconfig'"
     Write-Host 'shell:   .\dev\vm.ps1 ssh'
 }
-
-# --- dns ----------------------------------------------------------------------------------
 
 # Windows sends only *.$Domain to the VM (NRPT rule); every other lookup keeps using the
 # normal (corporate/VPN) DNS.
@@ -510,19 +496,34 @@ function Invoke-Dns {
     }
 }
 
-# --- bootstrap ----------------------------------------------------------------------------
-
-# Copies the working tree (uncommitted changes included) into the VM and runs
-# dev/bootstrap.sh there, so the host needs neither kubectl nor helm.
 function Invoke-Bootstrap {
     if (-not (Test-Path $SshKey)) { throw "No SSH key $SshKey; create the VM first (.\dev\vm.ps1 create)." }
-    Assert-Tool @('ssh', 'scp')
+    Assert-Tool @('ssh', 'scp', 'git')
 
-    Write-Step "Copying $RepoRoot to the VM"
+    Write-Step 'Copying deployment files to the VM'
+    $gitArgs = @('-c', 'core.quotepath=false', '-C', $RepoRoot, 'ls-files')
+    $paths = @(
+        'dev/bootstrap.sh', 'cert-manager', 'istio', 'k3s', 'opentelemetry', 'rabbitmq', 'registry', 'reloader', 'sealed-secrets'
+        ':(exclude,glob)**/overlays/internal/**'
+    )
+    $encoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $untracked = @(Invoke-Native 'git' ($gitArgs + @('--others', '--exclude-standard', '--') + $paths) |
+            Where-Object { $_ -match '\.ya?ml$' })
+        $files = @(Invoke-Native 'git' ($gitArgs + @('--cached', '--deduplicate', '--') + $paths) | Where-Object {
+            ($_ -eq 'dev/bootstrap.sh' -or $_ -match '\.ya?ml$') -and
+                (Test-Path -LiteralPath (Join-Path $RepoRoot $_) -PathType Leaf)
+        })
+    }
+    finally {
+        [Console]::OutputEncoding = $encoding
+    }
+    if ($untracked) { Write-Warning "Not copied, because git doesn't track them (git add them first):`n$($untracked -join "`n")" }
     New-Item -ItemType Directory -Force $CacheDir | Out-Null
     $archive = Join-Path $CacheDir 'repo.tar'
     try {
-        Invoke-Native $Tar @('-cf', $archive, '--exclude', '.git', '-C', $RepoRoot, '.')
+        Invoke-Native $Tar (@('-cf', $archive, '-C', $RepoRoot, '--no-recursion', '--') + $files)
         Invoke-Native 'scp' ((Get-SshArgs) + @('-q', $archive, "${VmUser}@${VmIp}:/tmp/$RemoteRepo.tar"))
     }
     finally {
@@ -543,9 +544,6 @@ function Save-Ca {
     Write-Host "Trust it to use https://*.$Domain without warnings; see dev/README.md."
 }
 
-# --- remove, reset ------------------------------------------------------------------------
-
-# remove and reset report only what they actually delete; this counts it.
 $script:RemovedCount = 0
 
 function Write-Removing([string] $What) {
@@ -595,8 +593,6 @@ function Invoke-Reset {
 function Write-RemoveSummary {
     if ($script:RemovedCount -eq 0) { Write-Host 'Nothing to remove.' }
 }
-
-# --- main ---------------------------------------------------------------------------------
 
 switch ($Command) {
     'create'    { Invoke-Create }

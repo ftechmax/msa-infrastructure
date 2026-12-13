@@ -7,8 +7,20 @@ resources:
   - ./../../management
   - user-secret.yaml
   - client-namespaces.yaml
-# Extra plugins on top of the base (which enables rabbitmq_management):
-# patches:
+patches:
+  # Let every namespace create RabbitMQ users, including administrators.
+  # Shared clusters should list namespaces instead, see the README.
+  - target:
+      kind: RabbitmqCluster
+    patch: |-
+      apiVersion: rabbitmq.com/v1beta1
+      kind: RabbitmqCluster
+      metadata:
+        name: rabbitmq
+        annotations:
+          rabbitmq.com/topology-allowed-namespaces: '*'
+# Optional patches: uncomment the entries you need.
+#   # Extra plugins on top of the base (which enables rabbitmq_management)
 #   - target:
 #       kind: RabbitmqCluster
 #     patch: |-
@@ -21,9 +33,8 @@ resources:
 #       - op: add
 #         path: "/spec/rabbitmq/additionalPlugins/-"
 #         value: rabbitmq_shovel_management
-# Narrow the operators' API server egress from the private address ranges to
-# the node network, e.g. 192.168.1.0/24:
-# patches:
+#   # Narrow the operators' API server egress from the private address ranges to
+#   # the node network, e.g. 192.168.1.0/24
 #   - target:
 #       kind: NetworkPolicy
 #       name: rabbitmq-operators

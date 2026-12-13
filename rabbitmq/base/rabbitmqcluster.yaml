@@ -2,8 +2,6 @@ apiVersion: rabbitmq.com/v1beta1
 kind: RabbitmqCluster
 metadata:
   name: rabbitmq
-  annotations:
-    rabbitmq.com/topology-allowed-namespaces: '*'
 spec:
   image: rabbitmq:4.3.7-management
   replicas: 1

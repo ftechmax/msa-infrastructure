@@ -1,0 +1,66 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+  extends: [
+    'config:recommended',
+    'customManagers:githubActionsVersions',
+    ':semanticCommits',
+  ],
+  // Gives a bad release time to be withdrawn.
+  minimumReleaseAge: '3 days',
+  // Pull requests are disabled: an update merges when CI passes, and stays on its branch
+  // when CI fails.
+  automerge: true,
+  automergeType: 'branch',
+  prCreation: 'approval',
+  kubernetes: {
+    managerFilePatterns: ['/(^|/)(base|overlays)/.+\\.yaml$/'],
+  },
+  // Release URLs in kustomization.yaml; the kustomize manager only knows Helm charts,
+  // images and ?ref= URLs.
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/(^|/)kustomization\\.yaml$/'],
+      matchStrings: [
+        'https://github\\.com/(?<depName>[^/\\s]+/[^/\\s]+)/releases/download/(?<currentValue>[^/\\s]+)/',
+        'https://raw\\.githubusercontent\\.com/(?<depName>[^/\\s]+/[^/\\s]+)/(?<currentValue>v[^/\\s]+)/',
+      ],
+      datasourceTemplate: 'github-releases',
+      // Strict, so tags such as Reloader's chart-v2.2.21 don't count as releases.
+      versioningTemplate: 'semver',
+    },
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^k3s/overlays/local/plan\\.yaml$/'],
+      matchStrings: ['/channels/(?<currentValue>v\\d+\\.\\d+)\\s'],
+      depNameTemplate: 'k3s-channel',
+      datasourceTemplate: 'custom.k3s',
+      versioningTemplate: 'docker',
+    },
+  ],
+  // The minor version k3s' stable channel is on, e.g. v1.37.
+  customDatasources: {
+    k3s: {
+      defaultRegistryUrlTemplate: 'https://update.k3s.io/v1-release/channels',
+      transformTemplates: [
+        '{"releases": [{"version": $join($split(data[id="stable"].latest, ".")[[0..1]], ".")}]}',
+      ],
+    },
+  },
+  packageRules: [
+    {
+      groupName: 'istio',
+      matchDatasources: ['helm'],
+      matchPackageNames: ['base', 'istiod'],
+    },
+    {
+      groupName: 'cert-manager',
+      matchPackageNames: ['cert-manager/cert-manager'],
+    },
+    {
+      description: 'The channel list has no release dates, and stable is already delayed',
+      matchPackageNames: ['k3s-channel'],
+      minimumReleaseAge: null,
+    },
+  ],
+}

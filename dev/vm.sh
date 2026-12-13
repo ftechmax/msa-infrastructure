@@ -14,11 +14,10 @@ Usage: dev/vm.sh <command>
   stop       shuts the VM down
   ssh        shell on the VM
   dns        sends *.kube.internal lookups to the VM (systemd-resolved, sudo)
-  bootstrap  copies this repository to the VM and deploys it; safe to re-run
+  bootstrap  copies the deployment files to the VM and applies them
 EOF
 }
 
-# --- Settings -----------------------------------------------------------------------------
 # VM settings apply when the VM is created: change them here, then remove + create.
 # Keep them in sync with vm.ps1.
 
@@ -35,8 +34,6 @@ DOMAIN=kube.internal # dnsmasq on the VM answers every name in it with $VM_IP
 DEBIAN_IMAGE_BASE=https://cloud.debian.org/images/cloud/trixie/latest
 DEBIAN_IMAGE_FILE=debian-13-generic-amd64.qcow2
 
-# --- Paths --------------------------------------------------------------------------------
-
 DEV_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(dirname "$DEV_DIR")
 LIBVIRT_URI=qemu:///system
@@ -51,8 +48,6 @@ KNOWN_HOSTS=$HOME/.ssh/${VM_NAME}_known_hosts
 KUBECONFIG_FILE=$HOME/.kube/$VM_NAME
 CA_FILE=$HOME/.kube/$VM_NAME-ca.crt # issues the gateway's *.$DOMAIN certificate
 REMOTE_REPO=msa-infrastructure # in the VM user's home
-
-# --- Helpers ------------------------------------------------------------------------------
 
 step() { printf '\033[36m==> %s\033[0m\n' "$*"; }
 warn() { printf '\033[33mWARNING: %s\033[0m\n' "$*" >&2; }
@@ -80,9 +75,8 @@ ssh_args=(
 
 vm_ssh() { ssh "${ssh_args[@]}" -o BatchMode=yes "$VM_USER@$VM_IP" "$@"; }
 
-# Fills {{KEY}} placeholders in a template; fails on any placeholder left over.
 render() {
-  local template=$1 text pair key placeholder_re='\{\{([A-Z_]+)\}\}'
+  local template=$1 text pair key placeholder_re='\{\{([A-Z0-9_]+)\}\}'
   shift
   text=$(<"$template")
   for pair in "$@"; do
@@ -114,10 +108,8 @@ assert_vm_exists() {
   vm_exists || die "VM $VM_NAME doesn't exist; create it with dev/vm.sh create."
 }
 
-# --- create: host -------------------------------------------------------------------------
-
 check_host() {
-  require virsh virt-install curl sha512sum ssh ssh-keygen tar
+  require virsh virt-install curl sha512sum ssh ssh-keygen git tar
   [[ -e /dev/kvm ]] || warn "/dev/kvm is missing: no hardware virtualization, the VM will be very slow."
   virsh uri >/dev/null 2>&1 ||
     die "Can't connect to $LIBVIRT_URI. Start libvirtd (or virtqemud) and add yourself to the libvirt group."
@@ -167,8 +159,6 @@ ensure_ssh_key() {
   fi
 }
 
-# --- create: VM ---------------------------------------------------------------------------
-
 # Prints the path of the cached, checksum-verified Debian cloud image.
 download_image() {
   local image_dir=$CACHE_DIR/images sums sha512 image
@@ -195,12 +185,13 @@ download_image() {
 # Writes the cloud-init NoCloud seed (an ISO labelled cidata) to $1.
 #   https://docs.cloud-init.io/en/latest/reference/datasources/nocloud.html
 make_seed_iso() {
-  local iso=$1 seed=$CACHE_DIR/seed
+  local iso=$1 seed=$CACHE_DIR/seed channel
+  channel=$(bash "$DEV_DIR/k3s-channel.sh")
   rm -rf "$seed"
   mkdir -p "$seed"
   render "$DEV_DIR/cloud-init/user-data.yaml" \
     HOSTNAME="$VM_NAME" DOMAIN="$DOMAIN" USER="$VM_USER" VM_IP="$VM_IP" \
-    SSH_PUBLIC_KEY="$(<"$SSH_KEY.pub")" GUEST_AGENT=qemu-guest-agent >"$seed/user-data"
+    SSH_PUBLIC_KEY="$(<"$SSH_KEY.pub")" GUEST_AGENT=qemu-guest-agent K3S_CHANNEL="$channel" >"$seed/user-data"
   cat >"$seed/network-config" <<EOF
 version: 2
 ethernets:
@@ -280,6 +271,7 @@ new_vm() {
     --network "network=$NETWORK,model=virtio,mac=$(vm_mac)" \
     --graphics none \
     --console pty,target_type=serial \
+    --boot uefi \
     --import \
     --noautoconsole
 
@@ -339,8 +331,6 @@ cmd_create() {
   echo 'shell:   dev/vm.sh ssh'
 }
 
-# --- dns ----------------------------------------------------------------------------------
-
 # Per-link settings in systemd-resolved: only *.$DOMAIN goes to the VM, everything
 # else keeps using the host's normal DNS. They last until the bridge goes away
 # (network stopped, host rebooted); start reapplies them.
@@ -359,19 +349,37 @@ cmd_dns() {
 
   local name
   for name in "$VM_NAME.$DOMAIN" "any.name.$DOMAIN"; do
-    if ! resolvectl query --legend=no "$name" 2>/dev/null | grep -qF "$VM_IP"; then
+    if [[ $(resolvectl query --legend=no "$name" 2>/dev/null) != *"$VM_IP"* ]]; then
       warn "$name doesn't resolve to $VM_IP yet. Is the VM running? Check: resolvectl status $BRIDGE"
     fi
   done
 }
 
-# --- bootstrap ----------------------------------------------------------------------------
-
 cmd_bootstrap() {
   [[ -f $SSH_KEY ]] || die "No SSH key $SSH_KEY; create the VM first (dev/vm.sh create)."
-  step "Copying $REPO_ROOT to the VM"
-  tar -C "$REPO_ROOT" --exclude=.git -cf - . |
-    vm_ssh "rm -rf ~/$REMOTE_REPO && mkdir ~/$REMOTE_REPO && tar -xf - -C ~/$REMOTE_REPO"
+  require git tar
+  step 'Copying deployment files to the VM'
+  local paths=(
+    dev/bootstrap.sh cert-manager istio k3s opentelemetry rabbitmq registry reloader sealed-secrets
+    ':(exclude,glob)**/overlays/internal/**'
+  )
+  (
+    cd "$REPO_ROOT"
+    untracked=$(git ls-files --others --exclude-standard -- "${paths[@]}" | grep -E '\.ya?ml$' || true)
+    [[ -z $untracked ]] || warn "Not copied, because git doesn't track them (git add them first):"$'\n'"$untracked"
+    archive=$(mktemp)
+    trap 'rm -f -- "$archive"' EXIT
+    git ls-files --cached --deduplicate -z -- "${paths[@]}" |
+      while IFS= read -r -d '' path; do
+        case $path in
+        dev/bootstrap.sh | *.yaml | *.yml)
+          if [[ -f $path || -L $path ]]; then printf '%s\0' "$path"; fi
+          ;;
+        esac
+      done |
+      tar -cf "$archive" --null --no-recursion -T -
+    vm_ssh "rm -rf ~/$REMOTE_REPO && mkdir ~/$REMOTE_REPO && tar -xf - -C ~/$REMOTE_REPO" <"$archive"
+  )
   vm_ssh "cd ~/$REMOTE_REPO && bash dev/bootstrap.sh"
   save_ca
 }
@@ -386,9 +394,6 @@ save_ca() {
   echo "Trust it to use https://*.$DOMAIN without warnings; see dev/README.md."
 }
 
-# --- remove, reset ------------------------------------------------------------------------
-
-# remove and reset report only what they actually delete; this counts it.
 removed=0
 removing() {
   step "Removing $*"
@@ -406,7 +411,7 @@ cmd_remove() {
   if vm_exists; then
     removing "VM $VM_NAME and its disks"
     vm_running && virsh destroy "$VM_NAME" >/dev/null
-    # --nvram in case virt-install picked UEFI firmware.
+    # --nvram: the VM's UEFI variables.
     virsh undefine "$VM_NAME" --remove-all-storage --nvram >/dev/null
   fi
   if pool_exists; then
@@ -419,7 +424,7 @@ cmd_remove() {
     done
   fi
   if ip link show "$BRIDGE" >/dev/null 2>&1 && command -v resolvectl >/dev/null &&
-    resolvectl dns "$BRIDGE" 2>/dev/null | grep -qF "$VM_IP"; then
+    [[ $(resolvectl dns "$BRIDGE" 2>/dev/null) == *"$VM_IP"* ]]; then
     removing "DNS setting on $BRIDGE (sudo)"
     sudo resolvectl revert "$BRIDGE"
   fi
@@ -450,8 +455,6 @@ cmd_reset() {
 remove_summary() {
   ((removed > 0)) || echo 'Nothing to remove.'
 }
-
-# --- main ---------------------------------------------------------------------------------
 
 case ${1:-} in
 create) cmd_create ;;
