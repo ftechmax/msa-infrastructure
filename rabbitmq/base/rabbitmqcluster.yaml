@@ -3,7 +3,7 @@ kind: RabbitmqCluster
 metadata:
   name: rabbitmq
 spec:
-  image: rabbitmq:4.4.1-management
+  image: rabbitmq:4.4.2-management
   replicas: 1
   service:
     type: ClusterIP
