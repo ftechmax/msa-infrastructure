@@ -3,4 +3,4 @@ kind: Kustomization
 
 # make sure the version matches base
 resources:
-  - https://github.com/cert-manager/cert-manager/releases/download/v1.21.3/cert-manager.crds.yaml
+  - https://github.com/cert-manager/cert-manager/releases/download/v1.22.0/cert-manager.crds.yaml
